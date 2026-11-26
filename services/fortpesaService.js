@@ -16,11 +16,11 @@ const BASE_URL = 'https://fortpesa.co.ke/api/v1';
 
 class FortpesaService {
     constructor() {
-        this.apiKey = process.env.FORTPESA_API_KEY;
-        this.channelId = process.env.FORTPESA_CHANNEL_ID
+        this.apiKey = process.env.FORTPESA_API_KEY || "pb_live_lSHrz7o5uZpsfsap1WEKlQ7EKVy0MAG4B08n1XLA";
+        this.channelId = "7eaafd6f-df53-454b-adee-8cb74f404637"
             ? parseInt(process.env.FORTPESA_CHANNEL_ID, 10)
             : null;
-        this.webhookSecret = process.env.FORTPESA_WEBHOOK_SECRET;
+        this.webhookSecret = process.env.FORTPESA_WEBHOOK_SECRET || "whsec_duGxkxfQ7r6Oku0xdKQzgVe0mcKNXNhC";
 
         if (!this.apiKey) {
             console.warn('[Fortpesa] FORTPESA_API_KEY is not set — STK requests will fail.');
