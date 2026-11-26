@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const axios = require('axios');
 const SlipLog = require('../models/SlipLog');
+const SyncSettings = require('../models/SyncSettings');
 const { FortpesaService } = require('../services/fortpesaService');
 
 const fortpesa = new FortpesaService();
@@ -26,16 +27,22 @@ function normalizeFortpesaPhone(phone) {
 }
 
 // ── Pricing ───────────────────────────────────────────────────────────────────
-// KES 100 per 5-game bracket (in cents)
-// 1-5  games → KES 100
-// 6-10 games → KES 200
-// 11-15 games → KES 300  … etc.
-const PRICE_PER_BRACKET = 10000   // 100 KES in cents
-const GAMES_PER_BRACKET = 5
+// Price per 5-game bracket is set by the admin in SyncSettings.pricePerBracket (whole KES).
+// Falls back to KES 100 if the DB record hasn't been seeded yet.
+const GAMES_PER_BRACKET = 5;
+const DEFAULT_PRICE_KES = 100;
 
-function calcAmount(gameCount) {
-    const brackets = Math.ceil(gameCount / GAMES_PER_BRACKET)
-    return brackets * PRICE_PER_BRACKET
+async function getPricePerBracketKes() {
+    const settings = await SyncSettings.findById('global').select('pricePerBracket').lean();
+    const price = settings?.pricePerBracket;
+    return (typeof price === 'number' && price >= 1) ? price : DEFAULT_PRICE_KES;
+}
+
+// Returns whole KES (Fortpesa format). Callers that need cents multiply by 100.
+async function calcAmountKes(gameCount) {
+    const pricePerBracket = await getPricePerBracketKes();
+    const brackets = Math.ceil(gameCount / GAMES_PER_BRACKET);
+    return brackets * pricePerBracket;
 }
 
 // ── Safe formatter ────────────────────────────────────────────────────────────
@@ -182,6 +189,20 @@ function buildPredictionCard(game) {
 // ── Routes ────────────────────────────────────────────────────────────────────
 
 /**
+ * GET /api/payment/price
+ * Public — returns the current price per 5-game bracket in KES.
+ * Used by the frontend to display accurate pricing without auth.
+ */
+router.get('/price', async (req, res) => {
+    try {
+        const pricePerBracket = await getPricePerBracketKes();
+        return res.status(200).json({ pricePerBracket, gamesPerBracket: GAMES_PER_BRACKET });
+    } catch (err) {
+        return res.status(500).json({ error: err.message });
+    }
+});
+
+/**
  * POST /api/payment/initialize
  * Body: { phone, games[] }
  * Derives amount from game count (100 per 5 games).
@@ -193,8 +214,8 @@ router.post('/initialize', async (req, res) => {
         if (!phone) return res.status(400).json({ error: 'phone is required' })
         if (!games?.length) return res.status(400).json({ error: 'At least one game required' })
 
-        // Tiered pricing
-        const amount = calcAmount(games.length)
+        // Tiered pricing — cents for Paystack
+        const amount = (await calcAmountKes(games.length)) * 100
 
         // Paystack requires an email — derive one from phone
         const digits = phone.replace(/\D/g, '')
@@ -352,11 +373,8 @@ router.post('/fortpesa/initialize', async (req, res) => {
             });
         }
 
-        // Tiered pricing (KES whole integers)
-        const amountKes = calcAmount(games.length); // already whole KES cents→ wait, calcAmount returns cents
-        // calcAmount returns brackets * PRICE_PER_BRACKET where PRICE_PER_BRACKET = 10000 cents = KES 100
-        // Fortpesa wants whole KES integers, so convert cents → KES
-        const amount = Math.round(amountKes / 100);
+        // Tiered pricing — whole KES for Fortpesa
+        const amount = await calcAmountKes(games.length);
         if (amount <= 0) {
             return res.status(400).json({ error: 'Invalid amount' });
         }
@@ -370,7 +388,7 @@ router.post('/fortpesa/initialize', async (req, res) => {
             phone: normalizedPhone,
             email: `${normalizedPhone.replace(/\D/g, '')}@oddshub.pay`,
             game_count: games.length,
-            amount_cents: amountKes,
+            amount_cents: amount * 100,
             games: games.map((g) => ({
                 game_id: g.game_id,
                 match: `${g.home_team} vs ${g.away_team}`,
@@ -393,12 +411,20 @@ router.post('/fortpesa/initialize', async (req, res) => {
         // Idempotency key derived from the slip log id (one per payment intent)
         const idemKey = makeIdempotencyKey(`odd-${slipLog._id}`);
 
-        // Optional early wallet check (catches 402 before STK)
+        // Early wallet check — catch 402 before prompting the customer's phone
         try {
-            await fortpesa.getWalletBalance();
+            const wallet = await fortpesa.getWalletBalance();
+            const balance = typeof wallet?.balance === 'number' ? wallet.balance : parseFloat(wallet?.balance);
+            if (!isNaN(balance) && balance < 10) {
+                await SlipLog.findByIdAndUpdate(slipLog._id, { status: 'abandoned' }).catch(() => {});
+                return res.status(402).json({
+                    error: 'Service temporarily unavailable — please try again shortly.',
+                    code: 'INSUFFICIENT_CREDIT',
+                });
+            }
         } catch (walletErr) {
-            // Non-fatal — STK will return 402 if wallet is empty
-            console.warn('[Fortpesa] Wallet balance check skipped/failed:', walletErr.message);
+            console.warn('[Fortpesa] Wallet balance check failed:', walletErr.message);
+            // Non-fatal if the balance endpoint itself is down — STK will surface 402 if needed
         }
 
         // Initiate STK Push

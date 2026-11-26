@@ -44,18 +44,26 @@ const getSettings = async (req, res) => {
 
 const updateSettings = async (req, res) => {
     try {
-        const { scrapeUrl, scrollSteps, headless } = req.body;
+        const { scrapeUrl, scrollSteps, headless, pricePerBracket } = req.body;
         const patch = { updatedBy: req.admin.email };
         if (scrapeUrl !== undefined) patch.scrapeUrl = scrapeUrl;
         if (scrollSteps !== undefined) patch.scrollSteps = parseInt(scrollSteps);
         if (headless !== undefined) patch.headless = Boolean(headless);
+        if (pricePerBracket !== undefined) {
+            const price = parseInt(pricePerBracket, 10);
+            if (isNaN(price) || price < 1)
+                return res.status(400).json({ error: 'pricePerBracket must be a positive integer (whole KES)' });
+            patch.pricePerBracket = price;
+        }
 
         const settings = await SyncSettings.findByIdAndUpdate(
             'global',
             { $set: patch },
             { upsert: true, new: true }
         );
-        return res.status(200).json(settings);
+        const plain = settings.toObject();
+        plain.pricePerBracket = plain.pricePerBracket ?? 100;
+        return res.status(200).json(plain);
     } catch (err) {
         return res.status(500).json({ error: err.message });
     }
@@ -127,7 +135,10 @@ const getStats = async (req, res) => {
             featuredGames: settings?.featuredGames?.length || 0,
             totalSports: sports.length,
             lastSync: lastSync?.fetched_at || null,
-            settings,
+            settings: settings ? {
+                ...settings.toObject(),
+                pricePerBracket: settings.pricePerBracket ?? 100,
+            } : null,
         });
     } catch (err) {
         return res.status(500).json({ error: err.message });

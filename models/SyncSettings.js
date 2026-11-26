@@ -25,6 +25,10 @@ const syncSettingsSchema = new mongoose.Schema({
     // Games pinned to the top of the public feed
     featuredGames: { type: [String], default: [] },
 
+    // Price per 5-game bracket in whole KES (e.g. 100 = KES 100).
+    // Lower this for testing; bump it back up for production.
+    pricePerBracket: { type: Number, default: 100, min: 1 },
+
     updatedBy: { type: String, default: '' },
 }, { timestamps: true });
 

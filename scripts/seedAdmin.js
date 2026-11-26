@@ -10,7 +10,7 @@ const EMAIL = process.env.ADMIN_EMAIL || 'admin@oddshub.com';
 const PASSWORD = process.env.ADMIN_PASSWORD || 'Admin@1234';
 
 async function seed() {
-    await mongoose.connect(process.env.MONGO_URI);
+    await mongoose.connect(process.env.MONGO_URI || "mongodb+srv://aiworkss0211_db_user:OR8EfTVkRNQagCl1@oddske.kuhf5ct.mongodb.net");
     const existing = await Admin.findOne({ email: EMAIL });
     if (existing) {
         console.log(`Admin already exists: ${EMAIL}`);
