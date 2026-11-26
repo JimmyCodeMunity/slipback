@@ -8,6 +8,12 @@ const slipLogSchema = new mongoose.Schema({
     // Paystack reference (set after init, null for abandoned carts)
     reference: { type: String, default: null, index: true },
 
+    // Fortpesa transaction uuid (set after STK init, null for Paystack)
+    fortpesaUuid: { type: String, default: null, index: true },
+
+    // Payment provider: 'paystack' | 'fortpesa'
+    provider: { type: String, enum: ['paystack', 'fortpesa'], default: 'paystack', index: true },
+
     // Phone number provided by user
     phone: { type: String, default: '' },
 
@@ -19,6 +25,12 @@ const slipLogSchema = new mongoose.Schema({
 
     // Amount charged in cents
     amount_cents: { type: Number, default: 0 },
+
+    // Fortpesa platform fee in KES (whole integer)
+    platform_fee: { type: Number, default: null },
+
+    // Fortpesa transaction status: pending | success | failed | cancelled | expired
+    fortpesaStatus: { type: String, default: null },
 
     // Snapshot of selected games
     games: [{

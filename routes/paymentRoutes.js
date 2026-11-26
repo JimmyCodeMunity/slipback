@@ -2,6 +2,28 @@ const express = require('express');
 const router = express.Router();
 const axios = require('axios');
 const SlipLog = require('../models/SlipLog');
+const { FortpesaService } = require('../services/fortpesaService');
+
+const fortpesa = new FortpesaService();
+
+// ── Idempotency key helper ────────────────────────────────────────────────────
+function makeIdempotencyKey(prefix) {
+    const ts = Date.now().toString(36);
+    const rand = Math.random().toString(36).slice(2, 9);
+    return `${prefix}-${ts}-${rand}`.replace(/[^A-Za-z0-9._:-]/g, '-');
+}
+
+/**
+ * Normalise a Kenyan phone number to Fortpesa format: 254XXXXXXXXX (12 digits).
+ * Accepts: 0712345678, +254712345678, 254712345678.
+ * Returns null if invalid.
+ */
+function normalizeFortpesaPhone(phone) {
+    const digits = String(phone).replace(/\D/g, '');
+    if (digits.startsWith('254') && digits.length === 12) return digits;
+    if (digits.startsWith('0') && digits.length === 10) return `254${digits.slice(1)}`;
+    return null;
+}
 
 // ── Pricing ───────────────────────────────────────────────────────────────────
 // KES 100 per 5-game bracket (in cents)
@@ -303,4 +325,271 @@ router.get('/verify/:reference', async (req, res) => {
     }
 })
 
-module.exports = router
+// ═════════════════════════════════════════════════════════════════════════════
+// Fortpesa (M-Pesa STK Push) payment routes
+// ═════════════════════════════════════════════════════════════════════════════
+
+/**
+ * POST /api/payment/fortpesa/initialize
+ * Body: { phone, games[] }
+ * Derives amount from game count (100 per 5 games), creates a SlipLog,
+ * then initiates an M-Pesa STK Push via Fortpesa.
+ *
+ * Returns: { uuid, status, amount, platform_fee, phone, account_reference, … }
+ */
+router.post('/fortpesa/initialize', async (req, res) => {
+    try {
+        const { phone, games } = req.body;
+
+        if (!phone) return res.status(400).json({ error: 'phone is required' });
+        if (!games?.length) return res.status(400).json({ error: 'At least one game required' });
+
+        // Normalise phone to 254XXXXXXXXX (Fortpesa requirement)
+        const normalizedPhone = normalizeFortpesaPhone(phone);
+        if (!normalizedPhone) {
+            return res.status(400).json({
+                error: 'Invalid phone number. Use format 254712345678 or 0712345678.',
+            });
+        }
+
+        // Tiered pricing (KES whole integers)
+        const amountKes = calcAmount(games.length); // already whole KES cents→ wait, calcAmount returns cents
+        // calcAmount returns brackets * PRICE_PER_BRACKET where PRICE_PER_BRACKET = 10000 cents = KES 100
+        // Fortpesa wants whole KES integers, so convert cents → KES
+        const amount = Math.round(amountKes / 100);
+        if (amount <= 0) {
+            return res.status(400).json({ error: 'Invalid amount' });
+        }
+
+        // Account reference ≤ 12 chars, description ≤ 13 chars
+        const accountReference = `ODD${Date.now().toString(36).toUpperCase().slice(0, 6)}`.slice(0, 12);
+        const description = 'Predictions'.slice(0, 13);
+
+        // Log the slip attempt (pending, provider = fortpesa)
+        const slipLog = await SlipLog.create({
+            phone: normalizedPhone,
+            email: `${normalizedPhone.replace(/\D/g, '')}@oddshub.pay`,
+            game_count: games.length,
+            amount_cents: amountKes,
+            games: games.map((g) => ({
+                game_id: g.game_id,
+                match: `${g.home_team} vs ${g.away_team}`,
+                home_team: g.home_team,
+                away_team: g.away_team,
+                league: g.league || '',
+                odds: {
+                    home: g.odds?.home ?? null,
+                    draw: g.odds?.draw ?? null,
+                    away: g.odds?.away ?? null,
+                },
+                gg: { yes: g.gg?.yes ?? null, no: g.gg?.no ?? null },
+            })),
+            status: 'pending',
+            provider: 'fortpesa',
+            ip: req.ip || '',
+            userAgent: req.headers['user-agent'] || '',
+        });
+
+        // Idempotency key derived from the slip log id (one per payment intent)
+        const idemKey = makeIdempotencyKey(`odd-${slipLog._id}`);
+
+        // Optional early wallet check (catches 402 before STK)
+        try {
+            await fortpesa.getWalletBalance();
+        } catch (walletErr) {
+            // Non-fatal — STK will return 402 if wallet is empty
+            console.warn('[Fortpesa] Wallet balance check skipped/failed:', walletErr.message);
+        }
+
+        // Initiate STK Push
+        let stkData;
+        try {
+            stkData = await fortpesa.createStkPush({
+                amount,
+                phone: normalizedPhone,
+                channelId: fortpesa.channelId,
+                accountReference,
+                description,
+                idempotencyKey: idemKey,
+            });
+        } catch (stkErr) {
+            // Mark slip as abandoned if STK fails outright
+            await SlipLog.findByIdAndUpdate(slipLog._id, { status: 'abandoned' }).catch(() => {});
+            const msg = stkErr.response?.data?.error?.code || stkErr.message;
+            return res.status(502).json({ error: `Fortpesa STK failed: ${msg}` });
+        }
+
+        // Save the Fortpesa uuid to the slip log
+        await SlipLog.findByIdAndUpdate(slipLog._id, {
+            fortpesaUuid: stkData.uuid,
+            fortpesaStatus: stkData.status,
+            platform_fee: stkData.platform_fee ?? null,
+        });
+
+        return res.status(201).json({
+            uuid: stkData.uuid,
+            status: stkData.status,
+            amount: stkData.amount,
+            platform_fee: stkData.platform_fee,
+            phone: stkData.phone,
+            account_reference: stkData.account_reference,
+            provider_transaction_id: stkData.provider_transaction_id,
+            amount_display: `KES ${stkData.amount}`,
+        });
+    } catch (err) {
+        const msg = err.response?.data?.error?.message || err.response?.data?.message || err.message;
+        console.error('[Fortpesa Init Error]', msg);
+        return res.status(500).json({ error: msg });
+    }
+});
+
+/**
+ * GET /api/payment/fortpesa/transactions/:uuid
+ * Poll until terminal (success / failed / cancelled / expired).
+ * On success, generates predictions (same shape as Paystack verify).
+ */
+router.get('/fortpesa/transactions/:uuid', async (req, res) => {
+    try {
+        const { uuid } = req.params;
+        if (!uuid) return res.status(400).json({ error: 'Transaction uuid is required' });
+
+        const tx = await fortpesa.getTransaction(uuid);
+        const status = FortpesaService.normalizeStatus(tx.status);
+
+        // If terminal and successful, generate predictions + update slip log
+        if (status === 'success') {
+            const slipLog = await SlipLog.findOne({ fortpesaUuid: uuid });
+            if (slipLog && slipLog.status !== 'paid') {
+                await new Promise((r) => setTimeout(r, 3000)); // "Verifying odds…" delay parity
+
+                const games = slipLog.games || [];
+                const predictions = games.map(buildPredictionCard);
+
+                await SlipLog.findByIdAndUpdate(slipLog._id, {
+                    status: 'paid',
+                    fortpesaStatus: 'success',
+                    paid_at: new Date(),
+                }).catch(() => {});
+
+                return res.status(200).json({
+                    status: 'success',
+                    uuid,
+                    amount: tx.amount,
+                    currency: 'KES',
+                    paid_at: new Date().toISOString(),
+                    predictions,
+                });
+            }
+            if (slipLog && slipLog.status === 'paid') {
+                // Already paid — return cached predictions if we can rebuild
+                const games = slipLog.games || [];
+                const predictions = games.map(buildPredictionCard);
+                return res.status(200).json({
+                    status: 'success',
+                    uuid,
+                    amount: tx.amount,
+                    currency: 'KES',
+                    paid_at: slipLog.paid_at ? new Date(slipLog.paid_at).toISOString() : new Date().toISOString(),
+                    predictions,
+                });
+            }
+        }
+
+        // Terminal but not successful
+        if (FortpesaService.isTerminal(status)) {
+            await SlipLog.findOneAndUpdate(
+                { fortpesaUuid: uuid },
+                { fortpesaStatus: status, status: status === 'cancelled' || status === 'expired' ? 'abandoned' : 'pending' }
+            ).catch(() => {});
+            return res.status(200).json({
+                status,
+                uuid,
+                amount: tx.amount,
+                currency: 'KES',
+                error: status === 'failed' ? 'Payment failed. Please try again.' : `Payment ${status}.`,
+            });
+        }
+
+        // Still pending — client should keep polling
+        return res.status(200).json({
+            status: 'pending',
+            uuid,
+            amount: tx.amount,
+            currency: 'KES',
+        });
+    } catch (err) {
+        const code = err.response?.data?.error?.code;
+        const msg = err.response?.data?.error?.message || err.message;
+        if (code === 'TRANSACTION_NOT_FOUND' || err.response?.status === 404) {
+            return res.status(404).json({ error: 'Transaction not found' });
+        }
+        console.error('[Fortpesa Transaction Error]', msg);
+        return res.status(500).json({ error: msg });
+    }
+});
+
+/**
+ * POST /api/payment/fortpesa/webhook
+ * Fortpesa posts signed events on every status change.
+ * Verifies HMAC, then re-fetches the transaction before trusting state.
+ */
+router.post('/fortpesa/webhook', express.raw({ type: '*/*' }), async (req, res) => {
+    try {
+        const signature = req.headers['x-fortpesa-signature'];
+        const timestamp = req.headers['x-fortpesa-timestamp'];
+        const rawBody = req.body; // Buffer (express.raw)
+
+        if (!fortpesa.verifyWebhookSignature(rawBody, signature, timestamp)) {
+            return res.status(401).json({ error: 'Invalid webhook signature' });
+        }
+
+        let payload;
+        try {
+            payload = JSON.parse(rawBody.toString('utf8'));
+        } catch {
+            return res.status(400).json({ error: 'Invalid JSON body' });
+        }
+
+        const { event, data } = payload || {};
+        const uuid = data?.uuid;
+        const status = FortpesaService.normalizeStatus(data?.status);
+
+        if (!uuid) {
+            return res.status(400).json({ error: 'Missing uuid in webhook payload' });
+        }
+
+        // Re-fetch transaction — trust only the GET result
+        let tx;
+        try {
+            tx = await fortpesa.getTransaction(uuid);
+        } catch (fetchErr) {
+            console.error('[Fortpesa Webhook] Re-fetch failed:', fetchErr.message);
+            // Still return 2xx so Fortpesa stops retrying; we can't do more now
+            return res.status(200).json({ received: true });
+        }
+
+        const confirmedStatus = FortpesaService.normalizeStatus(tx.status);
+
+        // Update slip log
+        const slipLog = await SlipLog.findOne({ fortpesaUuid: uuid });
+        if (slipLog) {
+            const update = { fortpesaStatus: confirmedStatus };
+            if (confirmedStatus === 'success') {
+                update.status = 'paid';
+                update.paid_at = new Date();
+            } else if (confirmedStatus === 'failed' || confirmedStatus === 'cancelled' || confirmedStatus === 'expired') {
+                update.status = 'abandoned';
+            }
+            await SlipLog.findByIdAndUpdate(slipLog._id, update).catch(() => {});
+        }
+
+        // Respond quickly — heavy work (fulfilment) should be a background job
+        return res.status(200).json({ received: true, uuid, status: confirmedStatus });
+    } catch (err) {
+        console.error('[Fortpesa Webhook Error]', err.message);
+        // Always 2xx to avoid unnecessary retries when we can't do anything
+        return res.status(200).json({ received: true });
+    }
+});
+
+module.exports = router;
